@@ -52,6 +52,11 @@ export type RouteOptions = {
   outer?: boolean;
   /** Vertical lanes other edges already use; detours step past them instead of overlapping. */
   lanes?: Box[];
+  /**
+   * Every node the finished route must not cross, when wider than `obstacles` (which shape the
+   * preferred route): nodes of other scopes and unreachable code count too.
+   */
+  avoid?: Box[];
 };
 
 /**
@@ -70,12 +75,151 @@ export function routeEdge(
   obstacles: Box[],
   options: RouteOptions = {},
 ): EdgeGeometry {
+  const geometry = preferredRoute(source, target, obstacles, options);
+  const avoid = options.avoid ?? obstacles;
+  const others = avoid.filter((o) => o !== source && o !== target);
+  if (isClear(geometry.points, others)) return geometry;
+  // The preferred shape runs through a node (its lanes are chosen without checking every leg):
+  // keep its sides but let `routeBetween` find a clear shape between them.
+  const { points } = geometry;
+  const from = sideOf(points[0] as Point, points[1] as Point);
+  const to = sideOf(points.at(-1) as Point, points.at(-2) as Point);
+  const fallback = routeBetween(source, from, target, to, avoid);
+  return isClear(fallback.points, others) ? fallback : geometry;
+}
+
+const gridCoord = (v: number) => Math.round(v * 10) / 10;
+const uniq = (values: number[]) => [...new Set(values.map(gridCoord))].toSorted((a, b) => a - b);
+const gridIndex = (values: number[], v: number) => values.indexOf(gridCoord(v));
+
+/** Cap on grid points searched by `gridRoute`, so pathological inputs stay interactive. */
+const GRID_LIMIT = 40_000;
+
+/**
+ * Shortest orthogonal route (bends counting extra) from side `from` of `s` to side `to` of `t`
+ * that crosses no blocker, searched over the lines running a lane's width beside every blocker.
+ * Null when there is none or the grid would be too large.
+ */
+function gridRoute(s: Point, from: Side, t: Point, to: Side, blockers: Box[]): Point[] | null {
+  const s1 = outward(s, from, STUB);
+  const t1 = outward(t, to, STUB);
+  const xs = uniq([s1.x, t1.x, ...blockers.flatMap((o) => [o.x - LANE_GAP, o.x + o.width + LANE_GAP])]);
+  const ys = uniq([s1.y, t1.y, ...blockers.flatMap((o) => [o.y - LANE_GAP, o.y + o.height + LANE_GAP])]);
+  if (xs.length * ys.length > GRID_LIMIT) return null;
+  const inside = (p: Point) =>
+    blockers.some((o) => o.x < p.x && p.x < o.x + o.width && o.y < p.y && p.y < o.y + o.height);
+  const start = [gridIndex(xs, s1.x), gridIndex(ys, s1.y)] as const;
+  const goal = [gridIndex(xs, t1.x), gridIndex(ys, t1.y)] as const;
+
+  // Dijkstra over (column, row, heading); heading 0-3 follows DIRECTIONS, 4 is "not moved yet".
+  const DIRECTIONS = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ] as const;
+  const key = (i: number, j: number, d: number) => (j * xs.length + i) * 5 + d;
+  const cost = new Map<number, number>();
+  const prev = new Map<number, number>();
+  const heap = new MinHeap();
+  const startKey = key(start[0], start[1], 4);
+  cost.set(startKey, 0);
+  heap.push(0, startKey);
+  const blocked = new Map<string, boolean>();
+  const segmentClear = (a: Point, b: Point) => {
+    const id = `${a.x},${a.y},${b.x},${b.y}`;
+    let clear = blocked.get(id);
+    if (clear === undefined) {
+      clear = isClear([a, b], blockers);
+      blocked.set(id, clear);
+    }
+    return clear;
+  };
+  for (let item = heap.pop(); item; item = heap.pop()) {
+    const [c, k] = item;
+    if (c > (cost.get(k) ?? Infinity)) continue;
+    const d = k % 5;
+    const cell = (k - d) / 5;
+    const i = cell % xs.length;
+    const j = (cell - i) / xs.length;
+    if (i === goal[0] && j === goal[1]) {
+      const path: Point[] = [];
+      for (let at: number | undefined = k; at !== undefined; at = prev.get(at)) {
+        const ci = Math.floor(at / 5) % xs.length;
+        const cj = Math.floor(Math.floor(at / 5) / xs.length);
+        path.push({ x: xs[ci] as number, y: ys[cj] as number });
+      }
+      const route = simplify([s, ...path.toReversed(), t]);
+      return leaves(route, from) && leaves(route.toReversed(), to) ? route : null;
+    }
+    const here = { x: xs[i] as number, y: ys[j] as number };
+    for (const [nd, [di, dj]] of DIRECTIONS.entries()) {
+      const ni = i + di;
+      const nj = j + dj;
+      if (ni < 0 || nj < 0 || ni >= xs.length || nj >= ys.length) continue;
+      const there = { x: xs[ni] as number, y: ys[nj] as number };
+      if (inside(there) || !segmentClear(here, there)) continue;
+      const step = distance(here, there) + (d !== 4 && d !== nd ? BEND : 0);
+      const nk = key(ni, nj, nd);
+      if (c + step < (cost.get(nk) ?? Infinity)) {
+        cost.set(nk, c + step);
+        prev.set(nk, k);
+        heap.push(c + step, nk);
+      }
+    }
+  }
+  return null;
+}
+
+/** Binary min-heap of `[priority, value]` pairs. */
+class MinHeap {
+  private readonly items: [number, number][] = [];
+
+  push(priority: number, value: number) {
+    const items = this.items;
+    items.push([priority, value]);
+    for (let i = items.length - 1; i > 0;) {
+      const parent = (i - 1) >> 1;
+      if ((items[parent] as [number, number])[0] <= priority) break;
+      [items[i], items[parent]] = [items[parent] as [number, number], items[i] as [number, number]];
+      i = parent;
+    }
+  }
+
+  pop(): [number, number] | undefined {
+    const items = this.items;
+    const top = items[0];
+    const last = items.pop();
+    if (items.length > 0 && last) {
+      items[0] = last;
+      for (let i = 0; ;) {
+        const l = 2 * i + 1;
+        const r = l + 1;
+        let m = i;
+        if (l < items.length && (items[l] as [number, number])[0] < (items[m] as [number, number])[0]) m = l;
+        if (r < items.length && (items[r] as [number, number])[0] < (items[m] as [number, number])[0]) m = r;
+        if (m === i) break;
+        [items[i], items[m]] = [items[m] as [number, number], items[i] as [number, number]];
+        i = m;
+      }
+    }
+    return top;
+  }
+}
+
+/** The side a route leaves `end` by, given the next point along it. */
+function sideOf(end: Point, next: Point): Side {
+  if (sameX(end, next)) return next.y < end.y ? "top" : "bottom";
+  return next.x < end.x ? "left" : "right";
+}
+
+function preferredRoute(source: Box, target: Box, obstacles: Box[], options: RouteOptions): EdgeGeometry {
   const { exit = "bottom", flatTarget = false, back = false, outer = false, lanes = [] } = options;
   if (exit === "left") {
     // Leaving on the left is leaving on the right in a mirror image.
     const [s, t] = [mirror(source), mirror(target)];
     const mirrored = obstacles.map((o) => (o === source ? s : o === target ? t : mirror(o)));
-    const geometry = routeEdge(s, t, mirrored, { ...options, exit: "right", lanes: lanes.map(mirror) });
+    const geometry = preferredRoute(s, t, mirrored, { ...options, exit: "right", lanes: lanes.map(mirror) });
     return withLabel(geometry.points.map(({ x, y }) => ({ x: -x, y })));
   }
   const sourceX = centerX(source);
@@ -170,7 +314,15 @@ export function routeBetween(source: Box, from: Side, target: Box, to: Side, obs
   const routes = middles
     .map((middle) => simplify([s, s1, ...middle, t1, t]))
     .filter((points) => leaves(points, from) && leaves(points.toReversed(), to));
-  const clear = routes.filter((points) => isClear(points.slice(1, -1), blockers));
+  // The whole route must miss other nodes; only its end stubs may touch its own two nodes.
+  const others = blockers.slice(2);
+  const clear = routes.filter(
+    (points) => isClear(points, others) && isClear(points.slice(1, -1), [source, target]),
+  );
+  if (clear.length === 0) {
+    const searched = gridRoute(s, from, t, to, blockers);
+    if (searched) return withLabel(searched);
+  }
   const best = (clear.length > 0 ? clear : routes).toSorted((a, b) => routeCost(a) - routeCost(b))[0];
   return withLabel(best ?? [s, s1, t1, t]);
 }
@@ -321,6 +473,145 @@ function detour(
   }
   return [...start, { x, y: from.y }, { x, y: approach }, { x: t.x, y: approach }, t];
 }
+/** A routed edge as `separateCollinear` sees it. */
+export type NudgeRoute = {
+  points: Point[];
+  /** Edges into the same node may share their last stretch: that is a merge, not an overlap. */
+  target: string;
+  sourceBox: Box;
+  targetBox: Box;
+  /** False for routes the user shaped, which stay exactly as drawn. */
+  movable: boolean;
+};
+
+/** Offsets tried, nearest first, when sliding a segment off another edge's line. */
+const NUDGES = [LANE_GAP / 2, -LANE_GAP / 2, LANE_GAP, -LANE_GAP, 1.5 * LANE_GAP, -1.5 * LANE_GAP];
+
+/**
+ * Slides inner segments of automatic routes sideways where they run along another edge's line,
+ * which would make two edges read as one, or cross another too near a corner to hop. A move is
+ * kept only when the route stays clear of every node, still leaves and enters its nodes the
+ * same way, and has fewer such defects.
+ * Routes are updated in place.
+ */
+export function separateCollinear(routes: NudgeRoute[], boxes: Box[]): void {
+  for (let pass = 0; pass < 3; pass++) {
+    let changed = false;
+    for (const [i, route] of routes.entries()) {
+      if (!route.movable) continue;
+      if (overlapCount(route.points, i, routes) === 0 && cornerCrossings(route.points, i, routes) === 0)
+        continue;
+      for (let k = 1; k < route.points.length - 2; k++) {
+        const better = slideSegment(route, i, k, routes, boxes);
+        if (!better) continue;
+        route.points = better;
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) break;
+  }
+}
+
+function slideSegment(
+  route: NudgeRoute,
+  i: number,
+  k: number,
+  routes: NudgeRoute[],
+  boxes: Box[],
+): Point[] | null {
+  const { points, sourceBox, targetBox } = route;
+  const from = sideOf(points[0] as Point, points[1] as Point);
+  const to = sideOf(points.at(-1) as Point, points.at(-2) as Point);
+  const others = boxes.filter((o) => o !== sourceBox && o !== targetBox);
+  const cost = (candidate: Point[]) =>
+    // An overlap is worse than a crossing too near a corner to hop, but both count.
+    4 * overlapCount(candidate, i, routes) + cornerCrossings(candidate, i, routes);
+  const before = cost(points);
+  const a = points[k] as Point;
+  const axis = sameY(a, points[k + 1] as Point) ? "y" : "x";
+  for (const delta of NUDGES) {
+    const moved = points.slice();
+    for (const j of [k, k + 1]) {
+      const p = { ...(points[j] as Point) };
+      p[axis] += delta;
+      moved[j] = p;
+    }
+    const candidate = simplify(moved);
+    if (candidate.length < 2 || !leaves(candidate, from) || !leaves(candidate.toReversed(), to)) continue;
+    if (!isClear(candidate, others) || !isClear(candidate.slice(1, -1), [sourceBox, targetBox])) continue;
+    if (cost(candidate) < before) return candidate;
+  }
+  return null;
+}
+
+/** Collinear overlaps between `points` (only its segment `only`, if given) and the other routes. */
+function overlapCount(points: Point[], self: number, routes: NudgeRoute[], only?: number): number {
+  let count = 0;
+  const target = (routes[self] as NudgeRoute).target;
+  for (let k = 0; k < points.length - 1; k++) {
+    if (only !== undefined && k !== only) continue;
+    const a = points[k] as Point;
+    const b = points[k + 1] as Point;
+    for (const [j, other] of routes.entries()) {
+      if (j === self || other.target === target) continue;
+      for (let m = 0; m < other.points.length - 1; m++) {
+        if (collinearOverlap(a, b, other.points[m] as Point, other.points[m + 1] as Point)) count++;
+      }
+    }
+  }
+  return count;
+}
+
+/** Crossings between `points` and the other routes that sit too near a corner for a hop. */
+function cornerCrossings(points: Point[], self: number, routes: NudgeRoute[]): number {
+  const target = (routes[self] as NudgeRoute).target;
+  let count = 0;
+  for (const [j, other] of routes.entries()) {
+    if (j === self || other.target === target) continue;
+    count += unhoppable(points, other.points) + unhoppable(other.points, points);
+  }
+  return count;
+}
+
+/** Crossings of `horizontal`'s horizontal segments over `vertical`'s vertical ones that `crossings` skips. */
+function unhoppable(horizontal: Point[], vertical: Point[]): number {
+  const along = CORNER + MIN_HOP + 1;
+  const across = CORNER + 1;
+  let count = 0;
+  for (let k = 0; k < horizontal.length - 1; k++) {
+    const a = horizontal[k] as Point;
+    const b = horizontal[k + 1] as Point;
+    if (!sameY(a, b)) continue;
+    const [x0, x1] = [Math.min(a.x, b.x), Math.max(a.x, b.x)];
+    for (let m = 0; m < vertical.length - 1; m++) {
+      const c = vertical[m] as Point;
+      const d = vertical[m + 1] as Point;
+      if (!sameX(c, d)) continue;
+      const [y0, y1] = [Math.min(c.y, d.y), Math.max(c.y, d.y)];
+      const crosses = x0 + 0.5 < c.x && c.x < x1 - 0.5 && y0 + 0.5 < a.y && a.y < y1 - 0.5;
+      const hopped = x0 + along < c.x && c.x < x1 - along && y0 + across < a.y && a.y < y1 - across;
+      if (crosses && !hopped) count++;
+    }
+  }
+  return count;
+}
+
+/** Whether two axis-parallel segments run along the same line for more than a couple of pixels. */
+function collinearOverlap(a: Point, b: Point, c: Point, d: Point): boolean {
+  const horizontal = sameY(a, b) && !sameX(a, b);
+  const vertical = sameX(a, b) && !sameY(a, b);
+  if (horizontal !== (sameY(c, d) && !sameX(c, d)) || vertical !== (sameX(c, d) && !sameY(c, d)))
+    return false;
+  if (!horizontal && !vertical) return false;
+  const [along, across] = horizontal ? (["x", "y"] as const) : (["y", "x"] as const);
+  if (Math.abs(a[across] - c[across]) >= 3) return false;
+  const overlapLength =
+    Math.min(Math.max(a[along], b[along]), Math.max(c[along], d[along])) -
+    Math.max(Math.min(a[along], b[along]), Math.min(c[along], d[along]));
+  return overlapLength > 2;
+}
+
 /** Thin boxes around the vertical segments of a route, for `RouteOptions.lanes`. */
 export function verticalLanes(points: Point[]): Box[] {
   const boxes: Box[] = [];
@@ -364,9 +655,17 @@ export function labelWidth(label: string): number {
  * Centers where a label of `width` may go, best first: tucked beside the start of the line
  * (right of a vertical start, above a horizontal one, else the other side), then slid along
  * the first segment, so it reads as belonging to that exit without covering the line.
+ * Spots beside the next two segments follow, for when the first segment is short and crowded.
  */
 export function labelSpots(points: Point[], width: number): Point[] {
-  const [s, next] = points as [Point, Point];
+  const spots = segmentSpots(points[0] as Point, points[1] as Point, width, 2, true);
+  for (let k = 1; k < Math.min(points.length - 1, 3); k++) {
+    spots.push(...segmentSpots(points[k] as Point, points[k + 1] as Point, width, CORNER, false));
+  }
+  return spots;
+}
+
+function segmentSpots(s: Point, next: Point, width: number, from: number, always: boolean): Point[] {
   const vertical = Math.abs(s.x - next.x) < 0.5;
   const dir = vertical ? Math.sign(next.y - s.y) : Math.sign(next.x - s.x);
   const length = distance(s, next);
@@ -374,7 +673,8 @@ export function labelSpots(points: Point[], width: number): Point[] {
   const size = vertical ? LABEL_HEIGHT : width;
   const beside = vertical ? LABEL_GAP + width / 2 : LABEL_HEIGHT / 2 + 1;
   const spots: Point[] = [];
-  for (let at = 2; at === 2 || at + size <= length - LANE_GAP / 2; at += LABEL_HEIGHT / 2) {
+  const fits = (at: number) => at + size <= length - LANE_GAP / 2;
+  for (let at = from; at === from ? always || fits(at) : fits(at); at += LABEL_HEIGHT / 2) {
     const along = at + size / 2;
     for (const side of [1, -1]) {
       spots.push(

@@ -12,7 +12,7 @@ type Token = { text: string; line: number; start: number; end: number; string: b
 export function parseCuda(source: string): Program {
   const diagnostics: Diagnostic[] = [];
   const parser = new Parser(tokenize(source, diagnostics), diagnostics);
-  const body = parser.items("namespace");
+  const body = parser.program();
   // C runs no code outside functions, so top-level declarations are left out of the graph
   // once there are functions to show; top-level snippets without functions still work.
   const hasDefs = body.some((stmt) => stmt.type === "def");
@@ -46,7 +46,9 @@ function tokenize(source: string, diagnostics: Diagnostic[]): Token[] {
     } else if (ch === "#" && lineStart) {
       // `#include`, `#define`, `#pragma unroll`, ...: none of them is control flow.
       let end = lineEnd(source, i);
-      while (source[end - 1] === "\\" && end < source.length) end = lineEnd(source, end + 1);
+      const continued = (at: number) =>
+        source[at - 1] === "\\" || (source[at - 1] === "\r" && source[at - 2] === "\\");
+      while (continued(end) && end < source.length) end = lineEnd(source, end + 1);
       line += newlines(source, i, end);
       i = end;
     } else if (ch === '"' || ch === "'") {
@@ -107,6 +109,16 @@ class Parser {
     private readonly tokens: Token[],
     private readonly diagnostics: Diagnostic[],
   ) {}
+
+  /** Parses the whole input, reporting and skipping any `}` that closes nothing. */
+  program(): Stmt[] {
+    const stmts = this.items("namespace");
+    while (this.peek()) {
+      this.report((this.next() as Token).line, "Unmatched '}'");
+      stmts.push(...this.items("namespace"));
+    }
+    return stmts;
+  }
 
   /** Parses statements up to the end of the input or a closing `}`, which is left unread. */
   items(scope: Scope): Stmt[] {
@@ -289,7 +301,19 @@ class Parser {
     const keyword = this.next() as Token;
     const tokens: Token[] = [];
     let depth = 0;
+    /** `?` awaiting its `:` in a conditional expression such as `case a ? 1 : 2:`. */
+    let pendingTernaries = 0;
     for (let token = this.peek(); token; token = this.peek()) {
+      if (depth === 0 && token.text === "?" && !token.string) pendingTernaries++;
+      else if (depth === 0 && token.text === ":" && !token.string && pendingTernaries > 0) {
+        const after = this.tokens[this.index + 1];
+        if (!(after?.text === ":" && after.start === token.end)) {
+          pendingTernaries--;
+          tokens.push(token);
+          this.index++;
+          continue;
+        }
+      }
       if (depth === 0 && token.text === ":" && !token.string) {
         // `::` in `case Color::Red:` is two adjacent colons, not the end of the label.
         const after = this.tokens[this.index + 1];
@@ -312,7 +336,9 @@ class Parser {
   private tryStatement(token: Token): Stmt[] {
     this.index++;
     this.report(token.line, APPROXIMATE_TRY, "warning");
-    const stmts: Stmt[] = [{ type: "simple", text: "try", line: token.line, endLine: token.line }];
+    const stmts: Stmt[] = [
+      { type: "simple", text: "try", line: token.line, endLine: token.line, role: "try" },
+    ];
     stmts.push(...this.body(token));
     for (let next = this.peek(); next?.text === "catch"; next = this.peek()) {
       this.index++;

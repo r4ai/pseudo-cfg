@@ -39,7 +39,10 @@ export type WorkspaceAction =
   | { type: "move"; positions: Positions }
   /** Replaces how the user shaped an edge; null routes it automatically again. */
   | { type: "shapeEdge"; key: string; override: EdgeOverride | null }
-  /** Replaces the whole workspace (e.g., from an imported YAML spec), preserving undo. */
+  /**
+   * Replaces the whole workspace (e.g., from an imported YAML spec). Layout history is cleared:
+   * snapshots of the previous graph would otherwise be applied to unrelated nodes.
+   */
   | { type: "load"; workspace: SavedWorkspace }
   | { type: "checkpoint" }
   | { type: "tidy" }
@@ -85,13 +88,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     }
     case "load": {
       const loaded = initWorkspace(action.workspace);
-      const checkpointed = withCheckpoint(state);
-      return {
-        ...loaded,
-        undo: checkpointed.undo,
-        redo: [],
-        layoutEpoch: state.layoutEpoch + 1,
-      };
+      return { ...loaded, layoutEpoch: state.layoutEpoch + 1 };
     }
     case "checkpoint":
       return withCheckpoint(state);
@@ -153,7 +150,7 @@ function travel(state: WorkspaceState, from: "undo" | "redo", to: "undo" | "redo
       ...moved,
       cfg: snapshot.cfg,
       positions: snapshot.positions,
-      edges: kept(snapshot.edges, state.cfg),
+      edges: kept(snapshot.edges, snapshot.cfg),
     };
     // The graph changes wholesale, so the view fits it as after a switch.
     const rebuilt = rebuild(restored, state.source, snapshot.granularity);

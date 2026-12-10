@@ -84,3 +84,58 @@ list: [1, -2.5, "three", true]
     expect(yamlBlockString("a()\nb()\n")).toBe("|\n  a()\n  b()");
   });
 });
+
+function roundTrip(value: string) {
+  return parseYaml(`source: ${yamlBlockString(value, 2)}\nnext: 1\n`);
+}
+
+describe("YAML round-trip robustness", () => {
+  it.each([
+    ["first line more indented", "    int i = 0;\nwhile (i < n) {\n  i++;\n}\n"],
+    ["uniform leading indent", "    if x > 0:\n        y = 1\n"],
+    ["trailing blank lines", "a\n\n\n"],
+    ["only a newline", "\n"],
+    ["only newlines", "\n\n"],
+    ["empty", ""],
+    ["no trailing newline", "a\nb"],
+    ["whitespace-only line", "a\n   \nb\n"],
+    ["leading blank line", "\n  x\n"],
+    ["carriage returns", "a\r\nb\r\n"],
+    ["yaml-looking lines", "key: value\n- item\n# comment\n"],
+  ])("preserves %s", (_label, value) => {
+    expect(roundTrip(value)).toEqual({ source: value, next: 1 });
+  });
+
+  it("round-trips random source text", () => {
+    const alphabet = ["a", " ", "  ", "\n", "\n\n", ":", "#", "-", "\t", "x = 1", "'", '"'];
+    let seed = 42;
+    const rand = () => {
+      seed = (seed * 1103515245 + 12345) % 2 ** 31;
+      return seed / 2 ** 31;
+    };
+    for (let n = 0; n < 500; n++) {
+      let value = "";
+      const len = Math.floor(rand() * 12);
+      for (let i = 0; i < len; i++) value += alphabet[Math.floor(rand() * alphabet.length)];
+      expect(roundTrip(value)).toEqual({ source: value, next: 1 });
+    }
+  });
+
+  it("quotes number-like and reserved scalars", () => {
+    for (const value of ["1", "-1", "1.5", "1e3", "true", "null", ""]) {
+      expect(parseYaml(`k: ${yamlScalar(value)}`)).toEqual({ k: value });
+    }
+  });
+
+  it("rejects duplicate keys and never touches the prototype", () => {
+    expect(() => parseYaml("a: 1\na: 2")).toThrow(/Duplicate mapping key 'a'/);
+    const parsed = parseYaml("__proto__: {polluted: 1}") as Record<string, unknown>;
+    expect(Object.getPrototypeOf(parsed)).toBe(Object.prototype);
+    expect(Object.keys(parsed)).toEqual(["__proto__"]);
+  });
+
+  it("decodes YAML double-quoted escapes and literal tabs", () => {
+    expect(parseYaml('k: "a\tb \\x41 \\u00e9 \\U0001F600 \\e"')).toEqual({ k: "a\tb A é 😀 \u001b" });
+    expect(() => parseYaml('k: "\\q"')).toThrow(/Invalid escape/);
+  });
+});

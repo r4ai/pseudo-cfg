@@ -7,10 +7,12 @@ import {
   type EdgeGeometry,
   labelSpots,
   labelWidth,
+  type NudgeRoute,
   type Point,
   reanchor,
   routeBetween,
   routeEdge,
+  separateCollinear,
   type Side,
   toneOf,
   verticalLanes,
@@ -116,6 +118,7 @@ export function routeEdges(cfg: Cfg, boxes: Map<string, Box>, overrides: EdgeOve
     }
   }
   const exits = exitSides(cfg, boxes, overrides);
+  const allBoxes = [...boxes.values()];
   const routed: RoutedEdge[] = cfg.edges.flatMap((edge, index) => {
     const source = boxes.get(edge.source);
     const target = boxes.get(edge.target);
@@ -138,7 +141,7 @@ export function routeEdges(cfg: Cfg, boxes: Map<string, Box>, overrides: EdgeOve
     let geometry: EdgeGeometry;
     if (drawn) geometry = { points: drawn, labelAt: drawn[0] as Point, hops: [] };
     else if (override?.source || override?.target) {
-      geometry = routeBetween(source, sourceSide, target, targetSide, obstacles);
+      geometry = routeBetween(source, sourceSide, target, targetSide, allBoxes);
     } else {
       const exit = sourceSide === "top" ? "bottom" : sourceSide;
       const flatTarget = kinds.get(edge.target) === "block";
@@ -148,14 +151,26 @@ export function routeEdges(cfg: Cfg, boxes: Map<string, Box>, overrides: EdgeOve
         back: edge.back,
         outer: edge.jump,
         lanes,
+        avoid: allBoxes,
       });
     }
     lanes.push(...verticalLanes(geometry.points));
     return [{ ...edge, id: `${edge.source}>${edge.target}#${index}`, key, geometry, sourceSide, targetSide }];
   });
+  const nudged: NudgeRoute[] = routed.map((edge) => {
+    const override = overrides[edge.key];
+    return {
+      points: edge.geometry.points,
+      target: edge.target,
+      sourceBox: boxes.get(edge.source) as Box,
+      targetBox: boxes.get(edge.target) as Box,
+      movable: !override,
+    };
+  });
+  separateCollinear(nudged, allBoxes);
+  for (const [i, edge] of routed.entries()) edge.geometry.points = (nudged[i] as NudgeRoute).points;
   const routes = routed.map((edge) => edge.geometry.points);
   const hops = crossings(routes);
-  const allBoxes = [...boxes.values()];
   for (const [i, edge] of routed.entries()) {
     edge.geometry.hops = hops[i] ?? [];
     if (!edge.label) continue;

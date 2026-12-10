@@ -20,7 +20,7 @@ const DEFAULT_WORKSPACE: SavedWorkspace = {
 
 /** Workspace state, restored from and saved to localStorage. */
 export function useWorkspace() {
-  const [state, dispatch] = useReducer(workspaceReducer, undefined, () => initWorkspace(loadInitial()));
+  const [state, dispatch] = useReducer(workspaceReducer, undefined, initialState);
 
   useEffect(() => {
     // The shared code/spec is now the saved workspace; drop it from the address bar so a
@@ -46,6 +46,15 @@ export function useWorkspace() {
   }, [state.source, state.language, state.granularity, state.cfg, state.positions, state.edges]);
 
   return [state, dispatch] as const;
+}
+
+/** Never lets a corrupt saved workspace or link keep the app from starting. */
+function initialState() {
+  try {
+    return initWorkspace(loadInitial());
+  } catch {
+    return initWorkspace(DEFAULT_WORKSPACE);
+  }
 }
 
 /** A shared `#spec=` YAML link or `#code=` link wins over the saved workspace. */

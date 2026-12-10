@@ -142,8 +142,37 @@ export function isSavedWorkspace(value: unknown): value is SavedWorkspace {
     (record.language === undefined || VALID_LANGUAGES.has(record.language)) &&
     (record.edges === undefined || (typeof record.edges === "object" && record.edges !== null)) &&
     Array.isArray(cfgRecord.nodes) &&
-    Array.isArray(cfgRecord.edges)
+    cfgRecord.nodes.every(isCfgNodeLike) &&
+    Array.isArray(cfgRecord.edges) &&
+    cfgRecord.edges.every(isCfgEdgeLike) &&
+    Object.values(record.positions).every(isPointLike)
   );
+}
+
+const VALID_NODE_KINDS: ReadonlySet<unknown> = new Set(["start", "end", "block", "branch", "loop"]);
+
+function isCfgNodeLike(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const node = value as Record<string, unknown>;
+  return (
+    typeof node.id === "string" &&
+    VALID_NODE_KINDS.has(node.kind) &&
+    typeof node.label === "string" &&
+    isFiniteNum(node.line) &&
+    isFiniteNum(node.endLine)
+  );
+}
+
+function isCfgEdgeLike(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const edge = value as Record<string, unknown>;
+  return typeof edge.source === "string" && typeof edge.target === "string";
+}
+
+function isPointLike(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const point = value as Record<string, unknown>;
+  return isFiniteNum(point.x) && isFiniteNum(point.y);
 }
 
 /** Infers language from file extension when `--lang` is omitted. */
@@ -792,6 +821,130 @@ export function resetEdge(
   };
 }
 
+type FieldKind = "string" | "number" | "boolean" | "ids" | "points";
+
+/** Field schema per batch op: `true` marks a required field. Unknown ops and fields are rejected. */
+const BATCH_OP_FIELDS: Record<BatchOp["op"], Record<string, [FieldKind, boolean]>> = {
+  source: { code: ["string", true] },
+  granularity: { value: ["string", true] },
+  language: { value: ["string", true], code: ["string", false] },
+  tidy: {},
+  "node.move": {
+    id: ["ids", true],
+    x: ["number", false],
+    y: ["number", false],
+    cx: ["number", false],
+    cy: ["number", false],
+    dx: ["number", false],
+    dy: ["number", false],
+    below: ["string", false],
+    above: ["string", false],
+    leftOf: ["string", false],
+    rightOf: ["string", false],
+    alignX: ["string", false],
+    alignY: ["string", false],
+    gap: ["number", false],
+    snap: ["boolean", false],
+  },
+  "edge.route": { edge: ["string", true], from: ["string", false], to: ["string", false] },
+  "edge.shift": {
+    edge: ["string", true],
+    segment: ["number", true],
+    delta: ["number", false],
+    at: ["number", false],
+    snap: ["boolean", false],
+  },
+  "edge.points": {
+    edge: ["string", true],
+    points: ["points", false],
+    via: ["points", false],
+    from: ["string", false],
+    to: ["string", false],
+  },
+  "edge.reset": { edge: ["string", false], all: ["boolean", false] },
+};
+
+function matchesFieldKind(value: unknown, kind: FieldKind): boolean {
+  switch (kind) {
+    case "string":
+      return typeof value === "string";
+    case "number":
+      return isFiniteNum(value);
+    case "boolean":
+      return typeof value === "boolean";
+    case "ids":
+      return (
+        typeof value === "string" ||
+        (Array.isArray(value) && value.length > 0 && value.every((v) => typeof v === "string"))
+      );
+    case "points":
+      return (
+        Array.isArray(value) &&
+        value.every(
+          (p) =>
+            typeof p === "object" &&
+            p !== null &&
+            isFiniteNum((p as Record<string, unknown>).x) &&
+            isFiniteNum((p as Record<string, unknown>).y),
+        )
+      );
+  }
+}
+
+/**
+ * Validates untrusted JSON (e.g. from `pseudo-cfg apply`) as a list of batch operations.
+ *
+ * @throws Error naming the first offending operation, unknown op, unknown field or mistyped field.
+ */
+export function validateBatchOps(list: readonly unknown[]): BatchOp[] {
+  const validOps = Object.keys(BATCH_OP_FIELDS).join(", ");
+  for (const [i, item] of list.entries()) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      throw new Error(`Operation #${i} must be an object with a string 'op' field.`);
+    }
+    const record = item as Record<string, unknown>;
+    const op = record.op;
+    if (typeof op !== "string" || !Object.hasOwn(BATCH_OP_FIELDS, op)) {
+      throw new Error(`Operation #${i}: unknown op '${String(op)}'. Expected one of: ${validOps}.`);
+    }
+    const fields = BATCH_OP_FIELDS[op as BatchOp["op"]];
+    for (const [key, value] of Object.entries(record)) {
+      if (key === "op") continue;
+      const spec = fields[key];
+      if (!spec) {
+        const allowed = Object.keys(fields);
+        throw new Error(
+          `Operation #${i} (${op}): unknown field '${key}'.${allowed.length > 0 ? ` Allowed: ${allowed.join(", ")}.` : ""}`,
+        );
+      }
+      if (!matchesFieldKind(value, spec[0])) {
+        throw new Error(`Operation #${i} (${op}): field '${key}' must be ${describeFieldKind(spec[0])}.`);
+      }
+    }
+    for (const [key, [, required]] of Object.entries(fields)) {
+      if (required && record[key] === undefined) {
+        throw new Error(`Operation #${i} (${op}): missing required field '${key}'.`);
+      }
+    }
+  }
+  return list as BatchOp[];
+}
+
+function describeFieldKind(kind: FieldKind): string {
+  switch (kind) {
+    case "string":
+      return "a string";
+    case "number":
+      return "a finite number";
+    case "boolean":
+      return "a boolean";
+    case "ids":
+      return "a node id or a non-empty array of node ids";
+    case "points":
+      return "an array of {x, y} points";
+  }
+}
+
 /** Applies a list of batch operations atomically; throws before returning if any op fails. */
 export function applyBatchOps(
   workspace: CliWorkspace,
@@ -845,6 +998,8 @@ function applySingleOp(workspace: CliWorkspace, op: BatchOp): CliWorkspace {
       if (op.all) return resetEdge(workspace, { all: true }).workspace;
       if (!op.edge) throw new Error("edge.reset requires 'edge' or 'all: true'.");
       return resetEdge(workspace, op.edge).workspace;
+    default:
+      throw new Error(`Unknown op '${(op as { op: unknown }).op}'.`);
   }
 }
 

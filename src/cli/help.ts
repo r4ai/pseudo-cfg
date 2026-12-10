@@ -145,6 +145,10 @@ Options:
   pseudo-cfg tidy <workspace.json> [--json]
 
 Discard all manual node positions and edge overrides and run a fresh structured layout.
+
+Options:
+  --json                      Output summary as JSON
+  -h, --help                  Show this help
 `,
 
   inspect: `Usage:
@@ -209,7 +213,8 @@ Subcommands:
   list <file.yaml|file.json>                      List all edges with handles, sides, and segment counts
   inspect <file.yaml|file.json> <edge>            Show detailed points, segments, label position, and hops
   route <workspace.json> <edge> [opts]            Pin exit/entry sides (--from / --to)
-  shift <workspace.json> <edge> <seg> [<delta>]   Slide a segment sideways (like dragging in the UI)
+  shift <workspace.json> <edge> <seg> (<delta> | --by <delta> | --at <coord>)
+                                                  Slide a segment sideways (like dragging in the UI)
   points <workspace.json> <edge> [<pts>] [opts]   Set explicit orthogonal points or --via waypoints
   reset <workspace.json> [<edge> | --all]         Return edge(s) to automatic routing
 
@@ -218,6 +223,19 @@ Edge selector formats:
   n3->n5         Source and target node IDs (when unambiguous)
   n3->n5:F       With label (accepts T/F or True/False/next/done/raise/back)
   n3>n5:False    Exact internal edge key
+
+Options:
+  --from <side>               route/points: exit side (top | right | bottom | left)
+  --to <side>                 route/points: entry side (top | right | bottom | left)
+  --by <delta>                shift: move the segment by this many px (same as <delta>)
+  --at <coord>                shift: move the segment to this absolute x (vertical) or y (horizontal)
+  --snap                      shift: snap the result to the 4px UI grid
+  --via <x,y ...>             points: waypoints between the source and target anchors
+  --all                       reset: reset every edge
+  --json                      Output result as JSON
+  -h, --help                  Show this help
+
+Negative coordinates may be passed directly (e.g. -20,100).
 `,
 
   apply: `Usage:
@@ -278,11 +296,25 @@ Options:
   pseudo-cfg export-yaml [file|-] [-o spec.yaml] [options]
 
 Export a workspace JSON or raw source as a declarative YAML overlay spec.
+
+Options:
+  -o, --out <path>            Output file path (prints YAML to stdout if omitted)
+  -l, --lang <python|cuda>    Syntax (for raw source input)
+  -g, --granularity <mode>    block | statement (for raw source input)
+  --code <text>               Inline pseudocode string
+  --example <name>            Export a built-in example
+  --json                      Output result as JSON
+  -h, --help                  Show this help
 `,
 
   examples: `Usage:
   pseudo-cfg examples [name] [--lang python|cuda] [--json]
 
 List built-in example pseudocode snippets, or print the source of a named example.
+
+Options:
+  -l, --lang <python|cuda>    Only list examples in this syntax
+  --json                      Output as JSON
+  -h, --help                  Show this help
 `,
 };

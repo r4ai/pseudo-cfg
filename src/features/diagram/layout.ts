@@ -242,11 +242,38 @@ function makeRoom(cfg: Cfg, positions: Positions, dirty: CfgNode[], isAdded: (no
   const ordered = dirty.map((node) => rects.get(node.id) as Rect).toSorted((a, b) => a.y - b.y);
   // Only added nodes push what they flow into; a node that merely grew keeps its neighbours put.
   const added = new Set(dirty.filter(isAdded).map((node) => node.id));
+  // Inserting a line pushes down the rest of its own scope only; other scopes move only as a
+  // whole, and only when the pushed scope would otherwise run into them.
+  const scopes = components(cfg).map((scope) => scope.nodes.map((node) => rects.get(node.id) as Rect));
+  const scopeOf = new Map(scopes.flatMap((list, i) => list.map((rect) => [rect, i] as const)));
   const pushDown = (from: Rect, by: number, except: Rect) => {
-    for (const other of rects.values()) if (other !== except && other.y >= from.y) other.y += by;
+    // `from` itself moves during the loop, so the threshold is read once up front.
+    const threshold = from.y;
+    const scope = scopeOf.get(from) as number;
+    for (const other of scopes[scope] as Rect[]) if (other !== except && other.y >= threshold) other.y += by;
+    settleScopes(scope);
   };
-
-  for (const rect of ordered) {
+  const settleScopes = (pushed: number) => {
+    const moved = new Set([pushed]);
+    for (let changed = true; changed;) {
+      changed = false;
+      const movedRects = [...moved].flatMap((i) => scopes[i] as Rect[]);
+      for (const [i, list] of scopes.entries()) {
+        if (moved.has(i)) continue;
+        let dy = 0;
+        for (const rect of list) {
+          for (const m of movedRects) {
+            if (overlaps(rect, m, GAP)) dy = Math.max(dy, m.y + m.height + GAP - rect.y);
+          }
+        }
+        if (dy <= 0) continue;
+        for (const rect of list) rect.y += dy;
+        moved.add(i);
+        changed = true;
+      }
+    }
+  };
+  const resolveOverlaps = (rect: Rect) => {
     for (let guard = 0; guard < 100; guard++) {
       const hit = [...rects.values()].find((other) => other !== rect && overlaps(rect, other, GAP));
       if (!hit) break;
@@ -256,16 +283,26 @@ function makeRoom(cfg: Cfg, positions: Positions, dirty: CfgNode[], isAdded: (no
       }
       pushDown(hit, rect.y + rect.height + GAP - hit.y, rect);
     }
+  };
+
+  for (const rect of ordered) {
+    resolveOverlaps(rect);
     if (!added.has(rect.id)) continue;
     for (const edge of cfg.edges) {
       const next = edge.source === rect.id && !edge.back ? rects.get(edge.target) : undefined;
       if (!next || next.y >= rect.y + rect.height + GAP) continue;
       // Only what the new node flows into moves; parallel branches stay where they are.
       const dy = rect.y + rect.height + GAP - next.y;
+      const moved: Rect[] = [];
       for (const id of descendants(cfg, next.id)) {
         const r = rects.get(id);
-        if (r && r !== rect) r.y += dy;
+        if (r && r !== rect) {
+          r.y += dy;
+          moved.push(r);
+        }
       }
+      // Shifted nodes may now sit on nodes outside the flow, such as another scope below.
+      for (const r of moved.toSorted((a, b) => a.y - b.y)) resolveOverlaps(r);
     }
   }
   for (const rect of rects.values()) positions[rect.id] = { x: rect.x, y: rect.y };

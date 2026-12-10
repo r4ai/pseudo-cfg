@@ -36,6 +36,7 @@ export function compileYamlSpec(yamlText: string): CompiledSpec {
   if (!isPlainObject(root)) {
     throw new Error("Diagram YAML spec must be a mapping with at least a 'source' field.");
   }
+  assertKnownKeys(root, ROOT_KEYS, "the spec root");
 
   const source = root.source;
   if (typeof source !== "string") {
@@ -64,6 +65,7 @@ export function compileYamlSpec(yamlText: string): CompiledSpec {
   if (!isPlainObject(layout)) {
     throw new Error("'layout' must be a mapping with optional 'nodes' and 'edges' sections.");
   }
+  assertKnownKeys(layout, LAYOUT_KEYS, "'layout'");
 
   const globalSnap = layout.snap === true;
 
@@ -156,27 +158,60 @@ export function resolveSemanticEdge(
     // Fall through to semantic endpoint resolution.
   }
 
-  const arrowIdx = trimmed.indexOf("->");
-  if (arrowIdx < 0) {
+  const parses = parseSemanticEdgeSelector(trimmed);
+  if (parses.length === 0) {
     return resolveEdge(routed, trimmed);
   }
 
-  const srcSelector = trimmed.slice(0, arrowIdx).trim();
-  let rhs = trimmed.slice(arrowIdx + 2).trim();
-  let tag: string | undefined;
-
-  const bracketTag = /\s*\[([^\]]+)\]\s*$/.exec(rhs);
-  if (bracketTag) {
-    tag = (bracketTag[1] as string).trim();
-    rhs = rhs.slice(0, bracketTag.index).trim();
-  } else {
-    const colonTag = /\s+:\s*([^\s]+)\s*$/.exec(rhs);
-    if (colonTag) {
-      tag = (colonTag[1] as string).trim();
-      rhs = rhs.slice(0, colonTag.index).trim();
+  // Labels may themselves contain `->` (CUDA `p->next`) or end in `[...]` (`a[i]`), so try every
+  // plausible split and report the error of the most likely one if none resolves.
+  let firstError: unknown;
+  for (const parsed of parses) {
+    try {
+      return resolveSemanticEdgeParts(nodes, routed, selector, parsed);
+    } catch (error) {
+      firstError ??= error;
     }
   }
+  throw firstError;
+}
 
+type SemanticEdgeParse = { srcSelector: string; rhs: string; tag?: string };
+
+/** Lists interpretations of `src -> dst [tag]`, most likely first (spaced arrows, explicit tags). */
+function parseSemanticEdgeSelector(selector: string): SemanticEdgeParse[] {
+  const arrows: number[] = [];
+  for (let i = selector.indexOf("->"); i >= 0; i = selector.indexOf("->", i + 2)) arrows.push(i);
+  const spaced = (i: number) => selector[i - 1] === " " && selector[i + 2] === " ";
+  arrows.sort((a, b) => Number(spaced(b)) - Number(spaced(a)));
+
+  const parses: SemanticEdgeParse[] = [];
+  for (const arrowIdx of arrows) {
+    const srcSelector = selector.slice(0, arrowIdx).trim();
+    const rawRhs = selector.slice(arrowIdx + 2).trim();
+    if (!srcSelector || !rawRhs) continue;
+    const tagged = splitEdgeTag(rawRhs);
+    if (tagged) parses.push({ srcSelector, ...tagged });
+    parses.push({ srcSelector, rhs: rawRhs });
+  }
+  return parses;
+}
+
+function splitEdgeTag(rhs: string): { rhs: string; tag: string } | null {
+  const bracketTag = /\s*\[([^\]]+)\]\s*$/.exec(rhs);
+  const colonTag = bracketTag ? null : /\s+:\s*([^\s]+)\s*$/.exec(rhs);
+  const match = bracketTag ?? colonTag;
+  if (!match) return null;
+  const rest = rhs.slice(0, match.index).trim();
+  return rest ? { rhs: rest, tag: (match[1] as string).trim() } : null;
+}
+
+function resolveSemanticEdgeParts(
+  nodes: CfgNode[],
+  routed: RoutedEdge[],
+  selector: string,
+  { srcSelector, rhs, tag }: SemanticEdgeParse,
+): { edge: RoutedEdge; index: number } {
   const srcNode = resolveSemanticNode(nodes, srcSelector);
   const tgtNode = resolveSemanticNode(nodes, rhs);
 
@@ -360,7 +395,8 @@ export function looksLikeYamlSpec(text: string): boolean {
 function applyYamlNodes(workspace: CliWorkspace, nodesSpec: YamlValue, globalSnap: boolean): CliWorkspace {
   const entries = normalizeNodeEntries(nodesSpec);
   let current = workspace;
-  for (const { selector, spec } of entries) {
+  for (const { selector, spec, where } of entries) {
+    assertKnownKeys(spec, NODE_SPEC_KEYS, where);
     const targetNode = resolveSemanticNode(current.cfg.nodes, selector);
     const refId = (val: YamlValue | undefined, field: string): string | undefined => {
       if (val === undefined || val === null) return undefined;
@@ -407,7 +443,8 @@ function applyYamlNodes(workspace: CliWorkspace, nodesSpec: YamlValue, globalSna
 function applyYamlEdges(workspace: CliWorkspace, edgesSpec: YamlValue, globalSnap: boolean): CliWorkspace {
   const entries = normalizeEdgeEntries(edgesSpec);
   let current = workspace;
-  for (const { selector, spec } of entries) {
+  for (const { selector, spec, where } of entries) {
+    assertKnownKeys(spec, EDGE_SPEC_KEYS, where);
     const boxes = nodeBoxes(current.cfg, current.positions);
     const routed = routeEdges(current.cfg, boxes, current.edges);
     const { edge } = resolveSemanticEdge(current.cfg.nodes, routed, selector);
@@ -447,6 +484,7 @@ function applyYamlEdges(workspace: CliWorkspace, edgesSpec: YamlValue, globalSna
         if (!isPlainObject(item)) {
           throw new Error(`Edge '${selector}' shift entry must be a mapping { segment, delta | at }.`);
         }
+        assertKnownKeys(item, SHIFT_KEYS, `${where} shift entry`);
         const seg = optNumber(item, ["segment", "seg", "index"]);
         if (seg === undefined || !Number.isInteger(seg)) {
           throw new Error(`Edge '${selector}' shift entry requires an integer 'segment'.`);
@@ -466,48 +504,102 @@ function applyYamlEdges(workspace: CliWorkspace, edgesSpec: YamlValue, globalSna
   return current;
 }
 
-function normalizeNodeEntries(val: YamlValue): { selector: string; spec: Record<string, YamlValue> }[] {
-  if (isPlainObject(val)) {
-    return Object.entries(val).map(([selector, spec]) => {
-      if (!isPlainObject(spec)) {
-        throw new Error(`layout.nodes['${selector}'] must be a mapping of placement properties.`);
-      }
-      return { selector, spec };
-    });
-  }
-  if (Array.isArray(val)) {
-    return val.map((item, idx) => {
-      if (!isPlainObject(item)) throw new Error(`layout.nodes[${idx}] must be a mapping.`);
-      const sel = pick(item, ["node", "id", "match", "target"]);
-      if (typeof sel !== "string") {
-        throw new Error(`layout.nodes[${idx}] must specify a string 'node' (or 'id') selector.`);
-      }
-      return { selector: sel, spec: item };
-    });
-  }
-  throw new Error("'layout.nodes' must be a mapping (selector -> properties) or a list.");
+type SpecEntry = { selector: string; spec: Record<string, YamlValue>; where: string };
+
+function normalizeNodeEntries(val: YamlValue): SpecEntry[] {
+  return normalizeEntries(val, "nodes", ["node", "id", "match", "target"], "placement");
 }
 
-function normalizeEdgeEntries(val: YamlValue): { selector: string; spec: Record<string, YamlValue> }[] {
+function normalizeEdgeEntries(val: YamlValue): SpecEntry[] {
+  return normalizeEntries(val, "edges", ["edge", "match", "key"], "routing");
+}
+
+function normalizeEntries(
+  val: YamlValue,
+  section: "nodes" | "edges",
+  selectorKeys: string[],
+  noun: string,
+): SpecEntry[] {
   if (isPlainObject(val)) {
     return Object.entries(val).map(([selector, spec]) => {
-      if (!isPlainObject(spec)) {
-        throw new Error(`layout.edges['${selector}'] must be a mapping of routing properties.`);
+      const where = `layout.${section}['${selector}']`;
+      // JS objects enumerate integer-like keys first, which would silently reorder the overlay.
+      if (/^\d+$/.test(selector)) {
+        throw new Error(
+          `${where}: numeric selectors break declaration order. Use the list form (- ${selectorKeys[0]}: "${selector}") or a line/ID selector.`,
+        );
       }
-      return { selector, spec };
+      if (!isPlainObject(spec)) throw new Error(`${where} must be a mapping of ${noun} properties.`);
+      return { selector, spec, where };
     });
   }
   if (Array.isArray(val)) {
     return val.map((item, idx) => {
-      if (!isPlainObject(item)) throw new Error(`layout.edges[${idx}] must be a mapping.`);
-      const sel = pick(item, ["edge", "match", "key"]);
+      const where = `layout.${section}[${idx}]`;
+      if (!isPlainObject(item)) throw new Error(`${where} must be a mapping.`);
+      const sel = pick(item, selectorKeys);
       if (typeof sel !== "string") {
-        throw new Error(`layout.edges[${idx}] must specify a string 'edge' selector.`);
+        throw new Error(`${where} must specify a string '${selectorKeys[0]}' selector.`);
       }
-      return { selector: sel, spec: item };
+      const selectors = new Set(selectorKeys);
+      const spec = Object.fromEntries(Object.entries(item).filter(([key]) => !selectors.has(key)));
+      return { selector: sel, spec, where };
     });
   }
-  throw new Error("'layout.edges' must be a mapping (selector -> properties) or a list.");
+  throw new Error(`'layout.${section}' must be a mapping (selector -> properties) or a list.`);
+}
+
+const ROOT_KEYS = ["source", "language", "lang", "granularity", "layout"];
+const LAYOUT_KEYS = ["nodes", "edges", "snap"];
+const NODE_SPEC_KEYS = [
+  "x",
+  "y",
+  "cx",
+  "cy",
+  "dx",
+  "dy",
+  "gap",
+  "below",
+  "above",
+  "leftOf",
+  "left-of",
+  "left_of",
+  "rightOf",
+  "right-of",
+  "right_of",
+  "alignX",
+  "align-x",
+  "align_x",
+  "alignY",
+  "align-y",
+  "align_y",
+  "snap",
+];
+const EDGE_SPEC_KEYS = [
+  "from",
+  "source",
+  "sourceSide",
+  "source_side",
+  "to",
+  "target",
+  "targetSide",
+  "target_side",
+  "points",
+  "via",
+  "shift",
+  "shifts",
+];
+const SHIFT_KEYS = ["segment", "seg", "index", "delta", "by", "at", "x", "y", "snap"];
+
+/** Rejects misspelled keys (e.g. `lefOf`, `langauge`) instead of silently ignoring them. */
+function assertKnownKeys(obj: Record<string, YamlValue>, allowed: readonly string[], where: string): void {
+  const known = new Set(allowed);
+  const unknown = Object.keys(obj).filter((key) => !known.has(key));
+  if (unknown.length > 0) {
+    throw new Error(
+      `Unknown key${unknown.length > 1 ? "s" : ""} ${unknown.map((k) => `'${k}'`).join(", ")} in ${where}. Allowed: ${allowed.join(", ")}.`,
+    );
+  }
 }
 
 function parseYamlPoints(val: YamlValue, field: string): Point[] {

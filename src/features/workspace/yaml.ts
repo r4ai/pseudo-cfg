@@ -184,25 +184,25 @@ class YamlParser {
     if (rawRest === "" || rawRest.startsWith("#")) {
       this.skipIgnorable();
       if (this.eof()) {
-        target[key] = null;
+        setEntry(target, key, null, lineNo);
         return;
       }
       const next = this.current();
-      if (next.indent > entryIndent || (next.indent === entryIndent && isSequenceLine(next.text))) {
-        target[key] = this.parseNode(next.indent);
-      } else {
-        target[key] = null;
-      }
+      const nested =
+        next.indent > entryIndent || (next.indent === entryIndent && isSequenceLine(next.text))
+          ? this.parseNode(next.indent)
+          : null;
+      setEntry(target, key, nested, lineNo);
       return;
     }
 
     const cleaned = stripComment(rawRest);
     if (isBlockScalarHeader(cleaned)) {
-      target[key] = this.parseBlockScalar(cleaned, entryIndent);
+      setEntry(target, key, this.parseBlockScalar(cleaned, entryIndent), lineNo);
       return;
     }
 
-    target[key] = parseInlineValue(cleaned, lineNo);
+    setEntry(target, key, parseInlineValue(cleaned, lineNo), lineNo);
   }
 
   private parseBlockScalar(header: string, parentIndent: number): string {
@@ -223,7 +223,10 @@ class YamlParser {
       const line = this.current();
       const blank = line.raw.trim() === "";
       if (blank) {
-        collected.push("");
+        // Whitespace beyond the block indentation is content (e.g. a line of spaces in source code).
+        collected.push(
+          blockIndent !== null && line.raw.length > blockIndent ? line.raw.slice(blockIndent) : "",
+        );
         this.pos++;
         continue;
       }
@@ -263,11 +266,21 @@ class YamlParser {
       body = parts.join("");
     }
 
-    if (body === "" && chomp !== "keep") return "";
+    // No content lines: only kept trailing line breaks remain (one per empty line).
+    if (collected.length === 0) return chomp === "keep" ? "\n".repeat(trailingBlanks) : "";
     if (chomp === "strip") return body;
     if (chomp === "keep") return `${body}${"\n".repeat(trailingBlanks + 1)}`;
     return `${body}\n`;
   }
+}
+
+/**
+ * Adds a mapping entry as an own data property (so `__proto__` cannot replace the prototype)
+ * and rejects duplicate keys instead of letting the last one silently win.
+ */
+function setEntry(target: Record<string, YamlValue>, key: string, value: YamlValue, lineNo: number): void {
+  if (Object.hasOwn(target, key)) throw yamlError(lineNo, `Duplicate mapping key '${key}'.`);
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
 }
 
 function isSequenceLine(text: string): boolean {
@@ -357,11 +370,56 @@ function parseQuotedString(raw: string, lineNo: number): string {
   }
   const inner = raw.slice(1, -1);
   if (quote === "'") return inner.replaceAll("''", "'");
-  try {
-    return JSON.parse(raw) as string;
-  } catch {
-    throw yamlError(lineNo, `Invalid escape sequence in double-quoted string: ${raw}`);
+  return decodeDoubleQuoted(inner, raw, lineNo);
+}
+
+const SIMPLE_ESCAPES: Readonly<Record<string, string>> = {
+  "0": "\0",
+  a: "\x07",
+  b: "\b",
+  t: "\t",
+  "\t": "\t",
+  n: "\n",
+  v: "\v",
+  f: "\f",
+  r: "\r",
+  e: "\x1b",
+  " ": " ",
+  '"': '"',
+  "/": "/",
+  "\\": "\\",
+  N: "\u0085",
+  _: "\u00a0",
+  L: "\u2028",
+  P: "\u2029",
+};
+const HEX_ESCAPE_LENGTH: Readonly<Record<string, number>> = { x: 2, u: 4, U: 8 };
+
+/** Decodes the body of a YAML double-quoted scalar (YAML 1.2 escapes, literal tabs allowed). */
+function decodeDoubleQuoted(inner: string, raw: string, lineNo: number): string {
+  let out = "";
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i] as string;
+    if (ch !== "\\") {
+      out += ch;
+      continue;
+    }
+    const esc = inner[++i];
+    if (esc === undefined) break;
+    const simple = SIMPLE_ESCAPES[esc];
+    if (simple !== undefined) {
+      out += simple;
+      continue;
+    }
+    const length = HEX_ESCAPE_LENGTH[esc];
+    const hex = length === undefined ? "" : inner.slice(i + 1, i + 1 + length);
+    if (length === undefined || !new RegExp(`^[0-9a-fA-F]{${length}}$`).test(hex)) {
+      throw yamlError(lineNo, `Invalid escape sequence in double-quoted string: ${raw}`);
+    }
+    out += String.fromCodePoint(Number.parseInt(hex, 16));
+    i += length;
   }
+  return out;
 }
 
 function parseFlowSequence(raw: string, lineNo: number): YamlValue[] {
@@ -380,8 +438,7 @@ function parseFlowMapping(raw: string, lineNo: number): Record<string, YamlValue
     const colon = findMappingColon(part);
     if (colon < 0) throw yamlError(lineNo, `Expected 'key: value' inside flow mapping, got '${part}'.`);
     const key = parseKey(part.slice(0, colon).trim(), lineNo);
-    const val = parseInlineValue(part.slice(colon + 1), lineNo);
-    out[key] = val;
+    setEntry(out, key, parseInlineValue(part.slice(colon + 1), lineNo), lineNo);
   }
   return out;
 }
@@ -435,23 +492,46 @@ function yamlError(lineNo: number, message: string): Error {
   return new Error(`YAML error on line ${lineNo}: ${message}`);
 }
 
-/** Formats a string safely as a YAML key or scalar. */
+const NUMBER_LIKE = /^[-+]?(?:\d[\d_]*)?\.?\d*(?:[eE][+-]?\d+)?$/;
+const RESERVED_SCALARS: ReadonlySet<string> = new Set(["true", "false", "null", "~", ""]);
+
+/** Formats a string safely as a YAML key or scalar, quoting anything that would parse as another type. */
 export function yamlScalar(value: string): string {
-  if (/^[A-Za-z0-9_.-]+$/.test(value) && value !== "true" && value !== "false" && value !== "null") {
+  if (/^[A-Za-z0-9_.-]+$/.test(value) && !RESERVED_SCALARS.has(value) && !NUMBER_LIKE.test(value)) {
     return value;
   }
   return JSON.stringify(value);
 }
 
-/** Formats a multiline source string as a YAML literal block scalar (`|`). */
+/**
+ * Formats a string as a YAML literal block scalar that {@link parseYaml} reads back losslessly.
+ *
+ * Picks the chomping indicator from the trailing newlines (`|-`, `|`, `|+`) and adds an explicit
+ * indentation indicator when the first content line itself starts with spaces. Values with carriage
+ * returns or other control characters fall back to a double-quoted JSON string.
+ *
+ * @param indent - Indentation of the body relative to the owning (top-level) key.
+ */
 export function yamlBlockString(value: string, indent = 2): string {
+  // oxlint-disable-next-line no-control-regex -- detecting control characters is the point
+  if (/[\u0000-\u0008\u000b-\u001f\u007f]/.test(value)) return JSON.stringify(value);
+
+  const trailingNewlines = (/\n*$/.exec(value) as RegExpExecArray)[0].length;
+  const content = value.slice(0, value.length - trailingNewlines);
+  const chomp =
+    content === "" ? (trailingNewlines > 0 ? "+" : "-") : ["-", "", "+"][Math.min(trailingNewlines, 2)];
+  const lines = content === "" ? [] : content.split("\n");
+  if (chomp === "+") {
+    for (let i = content === "" ? 0 : 1; i < trailingNewlines; i++) lines.push("");
+  }
+  // The parser infers the indentation from the first non-empty line; make it explicit whenever that
+  // line's own leading whitespace would be mistaken for (or hidden in) the block indentation.
+  const firstNonEmpty = lines.find((line) => line !== "");
+  const indicator =
+    firstNonEmpty !== undefined && (firstNonEmpty.startsWith(" ") || firstNonEmpty.trim() === "")
+      ? String(indent)
+      : "";
   const pad = " ".repeat(indent);
-  const trimmed = value.endsWith("\n") ? value.slice(0, -1) : value;
-  const header = value.endsWith("\n") ? "|" : "|-";
-  if (trimmed === "") return `${header}\n`;
-  const body = trimmed
-    .split("\n")
-    .map((line) => (line === "" ? "" : `${pad}${line}`))
-    .join("\n");
-  return `${header}\n${body}`;
+  const body = lines.map((line) => (line === "" ? "" : `${pad}${line}`)).join("\n");
+  return `|${indicator}${chomp}\n${body}`;
 }

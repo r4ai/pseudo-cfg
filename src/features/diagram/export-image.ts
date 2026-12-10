@@ -38,6 +38,8 @@ export function diagramToSvg(cfg: Cfg, positions: Positions, edgeOverrides: Edge
       },
     ]),
   ];
+  // An empty graph still yields a valid (padding-only) document instead of an Infinity viewBox.
+  if (all.length === 0) all.push({ x: 0, y: 0, width: 0, height: 0 });
   const minX = Math.min(...all.map((b) => b.x)) - PADDING;
   const minY = Math.min(...all.map((b) => b.y)) - PADDING;
   const width = Math.max(...all.map((b) => b.x + b.width)) + PADDING - minX;
@@ -94,6 +96,8 @@ export function diagramToSvg(cfg: Cfg, positions: Positions, edgeOverrides: Edge
  */
 export async function svgToPng(svg: string): Promise<Blob> {
   const image = new Image();
+  // A data URL (not a blob URL) keeps Safari from tainting the canvas. `escapeXml` has removed
+  // lone surrogates, on which `encodeURIComponent` would throw.
   image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
   await image.decode();
   const canvas = document.createElement("canvas");
@@ -130,6 +134,16 @@ export function downloadBlob(blob: Blob, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
+/**
+ * Escapes markup characters and replaces characters XML 1.0 forbids (control characters,
+ * U+FFFE/U+FFFF and lone surrogates) with U+FFFD, so the document always parses.
+ */
 function escapeXml(text: string): string {
-  return text.replace(/[<>&"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
+  return text
+    .replace(
+      // oxlint-disable-next-line no-control-regex -- matching forbidden control characters is the point
+      /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g,
+      "\ufffd",
+    )
+    .replace(/[<>&"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
 }

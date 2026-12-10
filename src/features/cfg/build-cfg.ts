@@ -119,14 +119,22 @@ class Builder {
     let ports = incoming;
     /** The basic block that `ports` falls out of, when statements may still be appended to it. */
     let open: string | null = null;
+    /** The node holding the latest `try` header among these statements. */
+    let tryHead: string | null = null;
 
     for (const stmt of stmts) {
+      // An exception may leave the `try` body anywhere, so its handlers and `finally` stay
+      // reachable from the `try` even when the body itself always returns.
+      if (ports.length === 0 && tryHead !== null && startsTryClause(stmt)) {
+        ports = [{ from: tryHead, label: null, jump: true }];
+      }
       if (stmt.type === "simple" || stmt.type === "return") {
         if (open !== null && this.granularity === "block") this.append(open, stmt.text, stmt.endLine);
         else {
           open = this.add("block", stmt.text, stmt.line, stmt.endLine);
           this.connect(ports, open);
         }
+        if (stmt.type === "simple" && stmt.role === "try") tryHead = open;
         ports = [{ from: open, label: stmt.type === "return" && stmt.raises ? "raise" : null }];
         if (stmt.type === "return") {
           this.connect(
@@ -158,10 +166,19 @@ class Builder {
           leave: stmt.infinite ? null : "False",
         });
       case "for":
-        return this.loop("loop", `for ${stmt.head}`, stmt, ports, stmt.body, stmt.orelse, loop, {
-          enter: "next",
-          leave: stmt.infinite ? null : "done",
-        });
+        return this.loop(
+          "loop",
+          `${stmt.async ? "async " : ""}for ${stmt.head}`,
+          stmt,
+          ports,
+          stmt.body,
+          stmt.orelse,
+          loop,
+          {
+            enter: "next",
+            leave: stmt.infinite ? null : "done",
+          },
+        );
       case "do":
         return this.doWhile(stmt, ports);
       case "switch":
@@ -286,4 +303,12 @@ class Builder {
   private report(line: number, message: string) {
     this.diagnostics.push({ line, message, severity: "error" });
   }
+}
+
+/** `except` / `catch` branches and `finally` headers, which an exception in a `try` body can reach. */
+function startsTryClause(stmt: Stmt): boolean {
+  if (stmt.type === "simple") return stmt.role === "finally";
+  if (stmt.type !== "if") return false;
+  const keyword = stmt.branches[0]?.keyword;
+  return keyword === "except" || keyword === "catch";
 }

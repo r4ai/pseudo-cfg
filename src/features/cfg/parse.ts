@@ -9,7 +9,11 @@
 export type Diagnostic = { line: number; message: string; severity: "error" | "warning" };
 
 export type Stmt =
-  | { type: "simple"; text: string; line: number; endLine: number }
+  /**
+   * `role` marks the headers of `try` and `finally`, so that the builder can keep the code
+   * after them reachable when the `try` body always returns.
+   */
+  | { type: "simple"; text: string; line: number; endLine: number; role?: "try" | "finally" }
   | { type: "return"; text: string; line: number; endLine: number; raises: boolean }
   | { type: "break" | "continue"; line: number }
   | { type: "if"; branches: IfBranch[] }
@@ -26,6 +30,8 @@ export type Stmt =
   | {
       type: "for";
       head: string;
+      /** `async for`. */
+      async?: boolean;
       line: number;
       endLine: number;
       body: Stmt[];
@@ -110,6 +116,13 @@ function toLogicalLines(physical: string[], offset: number, diagnostics: Diagnos
     result.push({ ...open, text: first.trim(), endLine: open.line });
     return [...result, ...toLogicalLines(physical.slice(open.line - offset), open.line, diagnostics)];
   }
+  if (open && depth > 0) {
+    // Likewise an unclosed bracket, typically one just typed as in `x = f(`.
+    diagnostics.push({ line: open.line, message: "Unclosed bracket", severity: "error" });
+    const first = physical[open.line - offset - 1] ?? "";
+    result.push({ ...open, text: scanLine(first, null).code.trim(), endLine: open.line });
+    return [...result, ...toLogicalLines(physical.slice(open.line - offset), open.line, diagnostics)];
+  }
   if (open) result.push(open);
   return result;
 }
@@ -175,7 +188,8 @@ function headerColon(text: string): number {
       i += quote.length - 1;
     } else if (ch === "(" || ch === "[" || ch === "{") depth++;
     else if (ch === ")" || ch === "]" || ch === "}") depth--;
-    else if (ch === ":" && depth === 0) return i;
+    // `:=` (an assignment expression, as in `while chunk := read():`) is not the header colon.
+    else if (ch === ":" && depth === 0 && text[i + 1] !== "=") return i;
   }
   return -1;
 }
@@ -185,23 +199,33 @@ function headerColon(text: string): number {
  * their body follows in sequence, except for `except` and `case`, which become branches
  * that may or may not be taken; `try` and `match` get a warning that this is approximate.
  */
-const SEQUENTIAL_KEYWORDS = new Set(["with", "class", "async", "try", "except", "finally", "match", "case"]);
+const SEQUENTIAL_KEYWORDS = new Set(["with", "class", "try", "except", "finally", "match", "case"]);
 const OPTIONAL_KEYWORDS = new Set(["except", "case"]);
 const APPROXIMATE: Record<string, string> = {
   try: "'try' is approximated: each 'except' is shown as a branch that may be taken",
   match: "'match' is approximated: each 'case' is shown as a branch that may be taken",
 };
 
+/** `while True:`, `while 1:` and their parenthesised forms have no exit but `break` or `return`. */
+const ALWAYS_TRUE = /^\(?\s*(?:True|1)\s*\)?$/;
+
 /** Leading identifier, so that `break2` or `return値` are not taken for keywords. */
 const leadingWord = (text: string) => /^[\p{L}\p{N}_]+/u.exec(text)?.[0];
 
 const COMPOUND_KEYWORDS = new Set(["if", "elif", "else", "while", "for", "def", ...SEQUENTIAL_KEYWORDS]);
 
-type Header = { keyword: string; rest: string; inline: string | null };
+/** `prefix` is `"async "` for `async def`, `async for` and `async with`, otherwise empty. */
+type Header = { keyword: string; rest: string; inline: string | null; prefix: string };
+
+const ASYNC_KEYWORDS = new Set(["def", "for", "with"]);
 
 /** Recognises `keyword rest:` (optionally followed by an inline body). */
 function parseHeader(text: string): Header | null {
   const keyword = leadingWord(text);
+  if (keyword === "async") {
+    const inner = parseHeader(text.slice(keyword.length).trimStart());
+    return inner && ASYNC_KEYWORDS.has(inner.keyword) ? { ...inner, prefix: "async " } : null;
+  }
   if (!keyword || !COMPOUND_KEYWORDS.has(keyword)) return null;
   const colon = headerColon(text);
   if (colon < 0) return null;
@@ -210,6 +234,7 @@ function parseHeader(text: string): Header | null {
     keyword,
     rest: text.slice(keyword.length, colon).trim(),
     inline: inline === "" ? null : inline,
+    prefix: "",
   };
 }
 
@@ -224,6 +249,7 @@ class Parser {
   /** Parses consecutive lines indented exactly `indent`. */
   block(indent: number): Stmt[] {
     const stmts: Stmt[] = [];
+    let afterExcept = false;
     for (let line = this.peek(); line && line.indent >= indent; line = this.peek()) {
       if (line.indent > indent) {
         this.report(line.line, "Unexpected indent");
@@ -236,7 +262,10 @@ class Parser {
         continue;
       }
       const header = parseHeader(line.text);
-      if (header && SEQUENTIAL_KEYWORDS.has(header.keyword)) {
+      // `else` after `except` runs when the `try` body raised nothing: shown in sequence, like `finally`.
+      const tryElse = header?.keyword === "else" && afterExcept;
+      afterExcept = header?.keyword === "except";
+      if (header && (SEQUENTIAL_KEYWORDS.has(header.keyword) || tryElse)) {
         stmts.push(...this.sequentialBlock(line, header));
         continue;
       }
@@ -255,7 +284,11 @@ class Parser {
       return [{ type: "if", branches: [{ ...branch, body: this.body(line, header) }] }];
     }
     const text = line.text.slice(0, line.text.length - (header.inline?.length ?? 0)).trimEnd();
-    return [{ type: "simple", text, line: line.line, endLine: line.endLine }, ...this.body(line, header)];
+    const role = header.keyword === "try" || header.keyword === "finally" ? header.keyword : undefined;
+    return [
+      { type: "simple", text, line: line.line, endLine: line.endLine, ...(role ? { role } : {}) },
+      ...this.body(line, header),
+    ];
   }
 
   private statement(line: Line): Stmt | null {
@@ -274,12 +307,13 @@ class Parser {
           endLine: line.endLine,
           body: this.body(line, header),
           orelse: this.elseClause(line.indent),
-          infinite: header.rest === "True",
+          infinite: ALWAYS_TRUE.test(header.rest),
         };
       case "for":
         return {
           type: "for",
           head: header.rest,
+          ...(header.prefix ? { async: true } : {}),
           line: line.line,
           endLine: line.endLine,
           body: this.body(line, header),
@@ -289,7 +323,7 @@ class Parser {
       case "def":
         return {
           type: "def",
-          header: `def ${header.rest}`,
+          header: `${header.prefix}def ${header.rest}`,
           line: line.line,
           endLine: line.endLine,
           body: this.body(line, header),

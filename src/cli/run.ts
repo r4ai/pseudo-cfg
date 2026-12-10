@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { Granularity, Language } from "@/features/cfg/build-cfg";
@@ -29,6 +29,7 @@ import {
   shiftEdgeSegment,
   tidyWorkspace,
   updateWorkspaceSource,
+  validateBatchOps,
 } from "@/features/workspace/diagram-ops";
 import { EXAMPLES } from "@/features/workspace/sample";
 import { sharedSource, sharedSpec, shareSpecUrl, shareUrl } from "@/features/workspace/share";
@@ -83,7 +84,7 @@ const DEFAULT_IO: CliIo = {
 
 export async function runCli(argv: string[], partialIo: Partial<CliIo> = {}): Promise<number> {
   const io: CliIo = { ...DEFAULT_IO, ...partialIo };
-  const wantsJson = argv.includes("--json");
+  const wantsJson = wantsJsonOutput(argv);
 
   try {
     return await dispatch(argv, io);
@@ -99,6 +100,17 @@ export async function runCli(argv: string[], partialIo: Partial<CliIo> = {}): Pr
   }
 }
 
+/** Mirrors how {@link parseCliArgs} reads `--json`, so error output matches the requested format. */
+function wantsJsonOutput(argv: string[]): boolean {
+  let json = false;
+  for (const token of argv) {
+    if (token === "--") break;
+    if (token === "--json" || token === "--json=true" || token === "--json=1") json = true;
+    else if (token === "--json=false" || token === "--json=0") json = false;
+  }
+  return json;
+}
+
 async function dispatch(argv: string[], io: CliIo): Promise<number> {
   const [cmd, ...rest] = argv;
   if (!cmd || cmd === "-h" || cmd === "--help") {
@@ -111,7 +123,7 @@ async function dispatch(argv: string[], io: CliIo): Promise<number> {
       io.writeStdout(TOP_HELP);
       return 0;
     }
-    const text = COMMAND_HELP[topic];
+    const text = COMMAND_HELP[topic === "to-yaml" ? "export-yaml" : topic];
     if (!text) throw new CliError(`Unknown command '${topic}'. Run 'pseudo-cfg --help' to list commands.`);
     io.writeStdout(text);
     return 0;
@@ -174,6 +186,14 @@ async function cmdInit(argv: string[], io: CliIo): Promise<number> {
   let workspace: CliWorkspace;
   let diagnostics: ReturnType<typeof createWorkspace>["diagnostics"];
   const fileArg = positionals[0];
+  if (
+    fileArg &&
+    fileArg !== "-" &&
+    values.out !== "-" &&
+    resolve(io.cwd, fileArg) === resolve(io.cwd, values.out)
+  ) {
+    throw new CliError("Refusing to overwrite the input file: pass a different path to -o.");
+  }
   if (values["from-url"] !== undefined) {
     const raw = values["from-url"].trim();
     const hash = raw.startsWith("#") ? raw : new URL(raw).hash;
@@ -197,7 +217,7 @@ async function cmdInit(argv: string[], io: CliIo): Promise<number> {
     workspace = compiled.workspace;
     diagnostics = compiled.diagnostics;
   } else {
-    const { source, language } = await resolveSourceInput(
+    const { source, language, fromStdin } = await resolveSourceInput(
       fileArg,
       {
         ...(values.code !== undefined ? { code: values.code } : {}),
@@ -206,10 +226,16 @@ async function cmdInit(argv: string[], io: CliIo): Promise<number> {
       },
       io,
     );
-    const granularity: Granularity = values.granularity ? parseGranularity(values.granularity) : "block";
-    const created = createWorkspace(source, { language, granularity });
-    workspace = created.workspace;
-    diagnostics = created.diagnostics;
+    if (fromStdin && !values.lang && looksLikeYamlSpec(source)) {
+      const compiled = compileYamlSpec(source);
+      workspace = compiled.workspace;
+      diagnostics = compiled.diagnostics;
+    } else {
+      const granularity: Granularity = values.granularity ? parseGranularity(values.granularity) : "block";
+      const created = createWorkspace(source, { language, granularity });
+      workspace = created.workspace;
+      diagnostics = created.diagnostics;
+    }
   }
 
   if (values.out === "-") {
@@ -751,9 +777,13 @@ async function cmdApply(argv: string[], io: CliIo): Promise<number> {
   const { workspace: updated, applied } = applyBatchOps(workspace, ops);
 
   if (!values["dry-run"]) {
+    // Render first: if rasterizing fails, the workspace file must stay untouched.
+    const rendered = values.render
+      ? await renderDiagram(updated, resolveRenderFormat(undefined, values.render), 2)
+      : undefined;
     await writeWorkspaceFile(wsPath, updated);
-    if (values.render) {
-      await renderToTarget(updated, values.render, undefined, 2, io);
+    if (values.render && rendered !== undefined) {
+      await writeFileAtomic(resolve(io.cwd, values.render), rendered);
     }
   }
 
@@ -1017,6 +1047,16 @@ async function cmdExamples(argv: string[], io: CliIo): Promise<number> {
   return 0;
 }
 
+/** Renders the diagram to bytes without touching the filesystem. */
+async function renderDiagram(
+  workspace: CliWorkspace,
+  format: "svg" | "png",
+  scale: number,
+): Promise<string | Buffer> {
+  const svg = diagramToSvg(workspace.cfg, workspace.positions, workspace.edges);
+  return format === "png" ? rasterizeSvgToPng(svg, scale) : svg;
+}
+
 async function renderToTarget(
   workspace: CliWorkspace,
   outArg: string,
@@ -1025,16 +1065,28 @@ async function renderToTarget(
   io: CliIo,
 ): Promise<number> {
   const format = explicitFormat ?? resolveRenderFormat(undefined, outArg);
-  const outPath = resolve(io.cwd, outArg);
-  await mkdir(dirname(outPath), { recursive: true });
-  const svg = diagramToSvg(workspace.cfg, workspace.positions, workspace.edges);
-  if (format === "png") {
-    const png = await rasterizeSvgToPng(svg, scale);
-    await writeFile(outPath, png);
-    return png.byteLength;
+  const bytes = await renderDiagram(workspace, format, scale);
+  await writeFileAtomic(resolve(io.cwd, outArg), bytes);
+  return Buffer.byteLength(bytes);
+}
+
+/** Writes via a sibling temp file and rename so a crash never leaves a truncated file behind. */
+async function writeFileAtomic(filePath: string, data: string | Buffer): Promise<void> {
+  const existing = await stat(filePath).catch(() => null);
+  if (existing && !existing.isFile()) {
+    // Devices and pipes such as /dev/stdout cannot be replaced by a rename.
+    await writeFile(filePath, data);
+    return;
   }
-  await writeFile(outPath, svg, "utf8");
-  return Buffer.byteLength(svg, "utf8");
+  await mkdir(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await writeFile(tmpPath, data);
+    await rename(tmpPath, filePath);
+  } catch (error) {
+    await rm(tmpPath, { force: true });
+    throw error;
+  }
 }
 
 function resolveRenderFormat(explicit: string | undefined, outPath: string | undefined): "svg" | "png" {
@@ -1070,15 +1122,14 @@ async function readWorkspaceFile(filePath: string): Promise<CliWorkspace> {
 }
 
 async function writeWorkspaceFile(filePath: string, workspace: CliWorkspace): Promise<void> {
-  await mkdir(dirname(filePath), { recursive: true });
-  await writeFile(filePath, `${JSON.stringify(workspace, null, 2)}\n`, "utf8");
+  await writeFileAtomic(filePath, `${JSON.stringify(workspace, null, 2)}\n`);
 }
 
 async function resolveSourceInput(
   fileArg: string | undefined,
   options: { code?: string; example?: string; fromUrl?: string; lang?: string },
   io: CliIo,
-): Promise<{ source: string; language: Language }> {
+): Promise<{ source: string; language: Language; fromStdin: boolean }> {
   if (options.fromUrl !== undefined) {
     const raw = options.fromUrl.trim();
     const hash = raw.startsWith("#") ? raw : new URL(raw).hash;
@@ -1087,6 +1138,7 @@ async function resolveSourceInput(
     return {
       source: decoded.source,
       language: options.lang ? parseLanguage(options.lang) : decoded.language,
+      fromStdin: false,
     };
   }
   if (options.example !== undefined) {
@@ -1094,24 +1146,27 @@ async function resolveSourceInput(
     return {
       source: example.source,
       language: options.lang ? parseLanguage(options.lang) : example.language,
+      fromStdin: false,
     };
   }
   if (options.code !== undefined) {
     return {
       source: options.code,
       language: options.lang ? parseLanguage(options.lang) : "python",
+      fromStdin: false,
     };
   }
   if (fileArg && fileArg !== "-") {
     const fullPath = resolve(io.cwd, fileArg);
     const source = await readFile(fullPath, "utf8");
     const language = options.lang ? parseLanguage(options.lang) : inferLanguageFromPath(fileArg);
-    return { source, language };
+    return { source, language, fromStdin: false };
   }
   if (fileArg === "-" || !io.stdinIsTTY) {
     const source = await io.readStdin();
+    if (source.trim() === "") throw new CliError("Input <stdin> is empty.");
     const language = options.lang ? parseLanguage(options.lang) : "python";
-    return { source, language };
+    return { source, language, fromStdin: true };
   }
   throw new CliError("No input source provided. Pass a source file, pipe stdin, or use --code / --example.");
 }
@@ -1167,19 +1222,32 @@ async function loadAnyDiagramWithYaml(
     );
   }
 
+  if (raw.trim() === "") {
+    throw new CliError(`Input ${label} is empty.`);
+  }
+
   if (isYamlPath(extPath) || (!extPath && looksLikeYamlSpec(raw))) {
     return { workspace: compileYamlSpec(raw).workspace, label, rawYaml: raw };
   }
 
-  const trimmed = raw.trimStart();
-  if (trimmed.startsWith("{")) {
+  const isJsonPath = extPath?.toLowerCase().endsWith(".json") ?? false;
+  if (isJsonPath || raw.trimStart().startsWith("{")) {
+    let parsed: unknown;
+    let parseFailed = false;
     try {
-      const parsed: unknown = JSON.parse(raw);
+      parsed = JSON.parse(raw);
+    } catch {
+      // Brace-initial text that is not JSON may be source code (e.g., a CUDA block).
+      parseFailed = true;
+    }
+    if (!parseFailed) {
       if (isSavedWorkspace(parsed)) {
         return { workspace: normalizeWorkspace(parsed), label, rawYaml: null };
       }
-    } catch {
-      // Not JSON — fall through and parse as source code (e.g., CUDA block).
+      throw new CliError(`${label} is JSON but not a valid pseudo-cfg workspace.`);
+    }
+    if (isJsonPath) {
+      throw new CliError(`File is not valid JSON: ${label}`);
     }
   }
 
@@ -1234,10 +1302,9 @@ function parseBatchOpsJson(raw: string): BatchOp[] {
   if (!list) {
     throw new CliError('Operations JSON must be an array of ops or an object `{ "ops": [...] }`.');
   }
-  for (const [i, item] of list.entries()) {
-    if (typeof item !== "object" || item === null || typeof (item as { op?: unknown }).op !== "string") {
-      throw new CliError(`Operation #${i} must be an object with a string 'op' field.`);
-    }
+  try {
+    return validateBatchOps(list);
+  } catch (error) {
+    throw new CliError(error instanceof Error ? error.message : String(error));
   }
-  return list as BatchOp[];
 }

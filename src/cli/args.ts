@@ -26,11 +26,19 @@ export class CliError extends Error {
   }
 }
 
-const NEGATIVE_NUMBER = /^-(?:\d+\.?\d*|\.\d+)$/;
+/** Tokens such as `-40`, `-12.5`, `-1e1` or `-20,100` (a negative point) are values, never flags. */
+const NEGATIVE_VALUE = /^-[\d.]/;
+
+/** Strict decimal number: rejects empty strings, whitespace, hex (`0x40`) and other `Number()` quirks. */
+const DECIMAL = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function toStrictNumber(raw: string): number {
+  return DECIMAL.test(raw) ? Number(raw) : Number.NaN;
+}
 
 /**
  * Parses CLI argv against a schema. Unlike `node:util`'s `parseArgs`, negative
- * numbers (e.g. `-40`, `-12.5`) are treated as values rather than unknown flags.
+ * values (e.g. `-40`, `-12.5`, `-20,100`) are treated as values rather than unknown flags.
  */
 export function parseCliArgs<T extends OptionSchema>(argv: string[], schema: T): ParsedArgs<T> {
   const byShort = new Map<string, string>();
@@ -47,7 +55,7 @@ export function parseCliArgs<T extends OptionSchema>(argv: string[], schema: T):
       positionals.push(...argv.slice(i + 1));
       break;
     }
-    if (token === "-" || !token.startsWith("-") || NEGATIVE_NUMBER.test(token)) {
+    if (token === "-" || !token.startsWith("-") || NEGATIVE_VALUE.test(token)) {
       positionals.push(token);
       continue;
     }
@@ -104,7 +112,7 @@ export function parseCliArgs<T extends OptionSchema>(argv: string[], schema: T):
 
 function parseValue(name: string, raw: string, type: "string" | "number"): string | number {
   if (type === "string") return raw;
-  const num = Number(raw);
+  const num = toStrictNumber(raw);
   if (!Number.isFinite(num)) {
     throw new CliError(`Option '--${name}' expects a finite number, got '${raw}'.`);
   }
@@ -112,7 +120,7 @@ function parseValue(name: string, raw: string, type: "string" | "number"): strin
 }
 
 export function parseNumberArg(label: string, raw: string): number {
-  const num = Number(raw);
+  const num = toStrictNumber(raw);
   if (!Number.isFinite(num)) {
     throw new CliError(`Expected a finite number for ${label}, got '${raw}'.`);
   }
@@ -120,7 +128,7 @@ export function parseNumberArg(label: string, raw: string): number {
 }
 
 export function parseIntegerArg(label: string, raw: string): number {
-  const num = Number(raw);
+  const num = toStrictNumber(raw);
   if (!Number.isInteger(num)) {
     throw new CliError(`Expected an integer for ${label}, got '${raw}'.`);
   }

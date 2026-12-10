@@ -141,20 +141,25 @@ function pointSegments(points: Point[]): (readonly [Point, Point])[] {
   return points.slice(1).map((b, i) => [points[i] as Point, b] as const);
 }
 
+/** Tolerance for floating-point drift in laid-out coordinates. */
+const EPSILON = 0.5;
+
 function findUnhoppedCrossings(routed: RoutedEdge[]): UnhoppedCrossing[] {
   const missing: UnhoppedCrossing[] = [];
   for (const [i, edge] of routed.entries()) {
     for (const [a, b] of pointSegments(edge.geometry.points)) {
       if (Math.abs(a.y - b.y) >= 0.5) continue;
       for (const [j, other] of routed.entries()) {
-        if (i === j) continue;
+        // Edges into the same node merge where they meet; that is not a crossing to hop.
+        if (i === j || edge.target === other.target) continue;
         for (const [c, d] of pointSegments(other.geometry.points)) {
           if (Math.abs(c.x - d.x) >= 0.5) continue;
+          // Strictly inside both segments: edges that merge or touch at an endpoint do not cross.
           const crosses =
-            Math.min(a.x, b.x) < c.x &&
-            c.x < Math.max(a.x, b.x) &&
-            Math.min(c.y, d.y) < a.y &&
-            a.y < Math.max(c.y, d.y);
+            Math.min(a.x, b.x) + EPSILON < c.x &&
+            c.x < Math.max(a.x, b.x) - EPSILON &&
+            Math.min(c.y, d.y) + EPSILON < a.y &&
+            a.y < Math.max(c.y, d.y) - EPSILON;
           const hopped = edge.geometry.hops.some(
             (h) => Math.abs(h.x - c.x) < 0.5 && Math.abs(h.y - a.y) < 0.5,
           );
